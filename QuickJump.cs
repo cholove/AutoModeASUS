@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -49,13 +50,19 @@ namespace AutoModeASUS
         private const int AUTO_JUMP_DELAY_MS = 400;    // 对话框出现后等待其初始化
         private const int AUTO_JUMP_RETRY_MS = 500;    // 失败重试间隔
         private const int AUTO_JUMP_MAX_ATTEMPTS = 3;  // 最多尝试次数
-        private const int RESTORE_DELAY_MS = 350;      // 跳转后恢复原文件名前的等待
+        private const int RESTORE_DELAY_MS = 350;      // 跳转后开始尝试恢复原文件的等待
+        private const int RESTORE_RETRY_MS = 200;      // 恢复轮询间隔
+        private const int RESTORE_TIMEOUT_MS = 4000;   // 恢复最长等待(导航可能较慢)
         private const int WM_GETTEXT = 0x000D;
+        private const int CANDIDATE_CACHE_MS = 300;    // 候选项枚举缓存(热键/浮层/自动跳转共用)
 
         internal static bool AutoJumpEnabled;
 
         private static System.Windows.Forms.Timer _pump;
         private static bool _autoBaselineDone;
+        private static List<JumpCandidate> _candidateCache;
+        private static DateTime _candidateCacheAt = DateTime.MinValue;
+        private static QuickJumpPanel _panel;
         private static readonly Dictionary<IntPtr, DateTime> _handledDialogs = new Dictionary<IntPtr, DateTime>();
         private static readonly Dictionary<IntPtr, PendingJump> _pendingJumps = new Dictionary<IntPtr, PendingJump>();
         private static readonly List<PendingRestore> _pendingRestores = new List<PendingRestore>();
@@ -68,11 +75,44 @@ namespace AutoModeASUS
 
         private sealed class PendingRestore
         {
-            public DateTime Due;
+            public DateTime Due;                // 下一次尝试时间
+            public DateTime Deadline;           // 超过该时间仍未导航完成则放弃
             public IntPtr Edit;                 // Win32 编辑框（WPS 时为零）
             public AutomationElement UiaEdit;   // WPS/UIA 编辑框（Win32 时为 null）
+            public IntPtr UiaHost;              // WPS 对话框句柄(导航后元素可能失效, 用它重新定位)
             public string Original;             // 跳转前编辑框里的原文本（如另存为的建议文件名）
             public string Injected;             // 注入的目录路径
+        }
+
+        // ------------- 阶段 0 抽离出的模型（对外行为不变） -------------
+
+        /// <summary>跳转候选项：资源管理器窗口 / Win11 标签页。</summary>
+        internal sealed class JumpCandidate
+        {
+            public string Path;             // 标签页对应的本地文件夹（原型, 根目录可能带尾反斜杠）
+            public IntPtr Frame;            // 所属资源管理器顶层帧窗口
+            public string FrameTitle;       // 帧标题快照（用于解析活动标签名）
+            public bool IsActiveTab;        // 是否为该帧中当前显示的标签
+            public bool IsMostRecentFrame;  // 是否属于最近活动的帧
+        }
+
+        private enum DialogKind { Std, Wps, Rule }
+
+        /// <summary>已识别的目标对话框；Kind 决定后续注入方式。</summary>
+        private sealed class DialogTarget
+        {
+            public IntPtr Hwnd;
+            public string ClassName;
+            public DialogKind Kind;
+            public Program.QuickJumpRule Rule;
+        }
+
+        /// <summary>同一资源管理器帧窗口下的标签页路径集合（枚举中间结果）。</summary>
+        private sealed class ExplorerFrame
+        {
+            public IntPtr Hwnd;
+            public string Title;
+            public List<string> Paths = new List<string>();
         }
 
         // ---------------- 安装 / 卸载 ----------------
@@ -93,6 +133,11 @@ namespace AutoModeASUS
         internal static void Uninstall()
         {
             if (!_installed) return;
+            if (_panel != null)
+            {
+                try { _panel.CloseImmediately(); } catch { }
+                _panel = null;
+            }
             try { UnregisterHotKey(IntPtr.Zero, HOTKEY_ID); } catch { }
             if (_filter != null)
             {
@@ -154,11 +199,112 @@ namespace AutoModeASUS
             {
                 if (m.Msg == WM_HOTKEY && m.WParam.ToInt64() == HOTKEY_ID)
                 {
-                    TryJump(GetForegroundWindow(), true);
+                    HandleHotkey();
                     return true; // 已处理, 不再分发
                 }
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Ctrl+G 入口：识别前台文件对话框 → 枚举候选项 → 打开自绘浮层。
+        /// 浮层已打开时再次按 Ctrl+G 用记住的对话框刷新列表（此时前台是浮层本身）。
+        /// </summary>
+        private static void HandleHotkey()
+        {
+            try
+            {
+                IntPtr dlg = (_panel != null && _panel.Visible) ? _panel.Dialog : GetForegroundWindow();
+                if (dlg == IntPtr.Zero) return;
+
+                string className;
+                DialogTarget target = ClassifyDialog(dlg, out className);
+                if (target == null)
+                {
+                    LogUnsupported(dlg, className);
+                    return;
+                }
+
+                // 与直接注入相同的失败提示：目标没有可写入的文件名框时不弹浮层
+                if (!CanShowPanel(target)) return;
+
+                List<JumpCandidate> candidates = GetExplorerCandidates();
+                if (candidates.Count == 0)
+                {
+                    Program.Log("快速跳转: 未获取到资源管理器当前文件夹");
+                    return;
+                }
+
+                ShowPanel(dlg, candidates);
+            }
+            catch (Exception ex)
+            {
+                Program.Log("快速跳转: 打开候选浮层异常 " + ex.Message);
+            }
+        }
+
+        /// <summary>目标对话框必须存在可写入的编辑框，否则浮层无意义。</summary>
+        private static bool CanShowPanel(DialogTarget target)
+        {
+            if (target.Kind == DialogKind.Wps)
+            {
+                if (FindWpsDialogElement(target.Hwnd) == null)
+                {
+                    Program.Log("快速跳转(WPS): 未识别到 WPS 文件浏览框");
+                    return false;
+                }
+                if (FindWpsEdit(target.Hwnd) == null)
+                {
+                    Program.Log("快速跳转(WPS): 未找到文件名输入框");
+                    return false;
+                }
+                return true;
+            }
+
+            if (target.Kind == DialogKind.Rule && IsUiaRule(target.Rule))
+                return FindRuleUiaEdit(target.Hwnd, target.Rule) != null;
+
+            if (FindFileNameEdit(target.Hwnd) == IntPtr.Zero)
+            {
+                Program.Log("快速跳转: 未找到对话框的文件名编辑框");
+                return false;
+            }
+            return true;
+        }
+
+        private static void ShowPanel(IntPtr dialog, List<JumpCandidate> candidates)
+        {
+            // 同一对话框重复触发 → 关掉旧浮层后按最新候选重建
+            if (_panel != null)
+            {
+                try { _panel.CloseImmediately(); } catch { }
+                _panel = null;
+            }
+
+            // 浮层期间抑制该对话框的自动跳转，避免两个入口同时注入
+            _pendingJumps.Remove(dialog);
+            _handledDialogs[dialog] = DateTime.Now;
+
+            Rectangle anchor = GetFileNameEditRect(dialog);
+            if (anchor.IsEmpty)
+            {
+                RECT rc;
+                if (GetWindowRect(dialog, out rc))
+                    anchor = new Rectangle(rc.Left, rc.Top, rc.Right - rc.Left, (rc.Bottom - rc.Top) / 3);
+            }
+
+            var panel = new QuickJumpPanel(dialog, candidates);
+            _panel = panel;
+            panel.FormClosed += (s, e) => { if (_panel == panel) _panel = null; };
+            panel.ShowNear(anchor);
+            Program.Log("快速跳转: 候选浮层 {0} 项 (对话框 0x{1})",
+                candidates.Count, dialog.ToInt64().ToString("X"));
+        }
+
+        /// <summary>供浮层关闭路径清理引用。</summary>
+        internal static void NotifyPanelClosed(QuickJumpPanel panel)
+        {
+            if (_panel == panel) _panel = null;
         }
 
         // ---------------- 核心逻辑 ----------------
@@ -173,22 +319,12 @@ namespace AutoModeASUS
             {
                 if (dlg == IntPtr.Zero) return false;
 
-                var cls = new StringBuilder(64);
-                GetClassName(dlg, cls, cls.Capacity);
-                string className = cls.ToString();
-
-                bool isStd = className == "#32770";
-                bool isWps = className == "Qt5QWindowIcon" && IsWpsProcess(dlg);
-
-                Program.QuickJumpRule rule = null;
-                if (!isStd && !isWps)
+                string className;
+                DialogTarget target = ClassifyDialog(dlg, out className);
+                if (target == null)
                 {
-                    rule = MatchRule(dlg, className);
-                    if (rule == null)
-                    {
-                        if (logUnsupported) LogUnsupported(dlg, className);
-                        return false; // 非文件对话框(或无匹配规则) → 不做任何事
-                    }
+                    if (logUnsupported) LogUnsupported(dlg, className);
+                    return false; // 非文件对话框(或无匹配规则) → 不做任何事
                 }
 
                 string path = GetActiveExplorerFolder();
@@ -197,38 +333,149 @@ namespace AutoModeASUS
                     Program.Log("快速跳转: 未获取到资源管理器当前文件夹");
                     return false;
                 }
-                if (!path.EndsWith("\\")) path += "\\"; // 末尾反斜杠 → 对话框按"进入文件夹"处理
 
-                if (rule != null)
-                {
-                    return RuleJump(dlg, path, rule);
-                }
-
-                if (isWps)
-                {
-                    return WpsJump(dlg, path);
-                }
-
-                IntPtr edit = FindFileNameEdit(dlg);
-                if (edit == IntPtr.Zero)
-                {
-                    Program.Log("快速跳转: 未找到对话框的文件名编辑框");
-                    return false;
-                }
-
-                string original = GetEditText(edit);
-                if (!SetTextWin32(edit, path)) return false;
-                PostMessage(edit, WM_KEYDOWN, (IntPtr)VK_RETURN, (IntPtr)1);
-                PostMessage(edit, WM_KEYUP, (IntPtr)VK_RETURN, (IntPtr)0xC0000001);
-                ScheduleRestore(edit, null, original, path);
-                Program.Log("快速跳转 → {0}", path);
-                return true;
+                return InjectPath(target, path);
             }
             catch (Exception ex)
             {
                 Program.Log("快速跳转异常: " + ex.Message);
                 return false;
             }
+        }
+
+        // ---------------- 阶段 0: 对话框识别与注入适配器 ----------------
+
+        private static string GetWindowClassName(IntPtr hwnd)
+        {
+            var sb = new StringBuilder(64);
+            GetClassName(hwnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        /// <summary>识别窗口类型；非文件对话框且无匹配规则时返回 null（className 始终回填）。</summary>
+        private static DialogTarget ClassifyDialog(IntPtr hwnd, out string className)
+        {
+            className = GetWindowClassName(hwnd);
+            if (className == "#32770")
+                return new DialogTarget { Hwnd = hwnd, ClassName = className, Kind = DialogKind.Std };
+
+            if (className == "Qt5QWindowIcon" && IsWpsProcess(hwnd))
+                return new DialogTarget { Hwnd = hwnd, ClassName = className, Kind = DialogKind.Wps };
+
+            var rule = MatchRule(hwnd, className);
+            if (rule != null)
+                return new DialogTarget { Hwnd = hwnd, ClassName = className, Kind = DialogKind.Rule, Rule = rule };
+
+            return null;
+        }
+
+        /// <summary>把目录注入已识别的对话框；末尾补反斜杠使对话框按"进入文件夹"处理。</summary>
+        private static bool InjectPath(DialogTarget target, string path)
+        {
+            if (target == null || string.IsNullOrEmpty(path)) return false;
+            if (!path.EndsWith("\\")) path += "\\";
+            switch (target.Kind)
+            {
+                case DialogKind.Rule: return RuleJump(target.Hwnd, path, target.Rule);
+                case DialogKind.Wps: return WpsJump(target.Hwnd, path);
+                default: return InjectWin32Edit(target.Hwnd, path);
+            }
+        }
+
+        /// <summary>标准文件对话框注入：写文件名框 → 回车 → 安排恢复原文件名。</summary>
+        private static bool InjectWin32Edit(IntPtr dlg, string path)
+        {
+            IntPtr edit = FindFileNameEdit(dlg);
+            if (edit == IntPtr.Zero)
+            {
+                Program.Log("快速跳转: 未找到对话框的文件名编辑框");
+                return false;
+            }
+
+            string original = GetEditText(edit);
+            if (!SetTextWin32(edit, path)) return false;
+            PostMessage(edit, WM_KEYDOWN, (IntPtr)VK_RETURN, (IntPtr)1);
+            PostMessage(edit, WM_KEYUP, (IntPtr)VK_RETURN, (IntPtr)0xC0000001);
+            ScheduleRestore(edit, null, original, path);
+            Program.Log("快速跳转 → {0}", path);
+            return true;
+        }
+
+        // ---------------- 阶段 2: 浮层交互支撑 ----------------
+
+        /// <summary>浮层确认：把选中路径注入对话框，并先归还前台焦点。</summary>
+        internal static bool InjectCandidate(IntPtr dialog, string path)
+        {
+            string className;
+            DialogTarget target = ClassifyDialog(dialog, out className);
+            if (target == null) return false;
+            try { SetForegroundWindow(dialog); } catch { }
+            return InjectPath(target, path);
+        }
+
+        /// <summary>浮层关闭后把键盘焦点交还对话框（Esc / 取消路径）。</summary>
+        internal static void RestoreDialogFocus(IntPtr dialog)
+        {
+            if (dialog == IntPtr.Zero || !IsWindow(dialog)) return;
+            try { SetForegroundWindow(dialog); } catch { }
+            try
+            {
+                string className;
+                DialogTarget target = ClassifyDialog(dialog, out className);
+                if (target == null) return;
+
+                AutomationElement edit = null;
+                if (target.Kind == DialogKind.Wps)
+                    edit = FindWpsEdit(dialog);
+                else if (target.Kind == DialogKind.Rule && IsUiaRule(target.Rule))
+                    edit = FindRuleUiaEdit(dialog, target.Rule);
+                else
+                {
+                    IntPtr h = FindFileNameEdit(dialog);
+                    if (h != IntPtr.Zero) edit = AutomationElement.FromHandle(h);
+                }
+                if (edit != null) edit.SetFocus();
+            }
+            catch { }
+        }
+
+        /// <summary>浮层锚点：优先"文件名"编辑框矩形；取不到返回空。</summary>
+        internal static Rectangle GetFileNameEditRect(IntPtr dialog)
+        {
+            try
+            {
+                string className;
+                DialogTarget target = ClassifyDialog(dialog, out className);
+                if (target == null) return Rectangle.Empty;
+
+                AutomationElement uiaEdit = null;
+                if (target.Kind == DialogKind.Wps)
+                    uiaEdit = FindWpsEdit(dialog);
+                else if (target.Kind == DialogKind.Rule && IsUiaRule(target.Rule))
+                    uiaEdit = FindRuleUiaEdit(dialog, target.Rule);
+
+                if (uiaEdit != null)
+                {
+                    System.Windows.Rect r = uiaEdit.Current.BoundingRectangle;
+                    if (!r.IsEmpty && r.Width > 0 && r.Height > 0)
+                        return new Rectangle((int)r.X, (int)r.Y, (int)r.Width, (int)r.Height);
+                    return Rectangle.Empty;
+                }
+
+                IntPtr edit = FindFileNameEdit(dialog);
+                if (edit == IntPtr.Zero) return Rectangle.Empty;
+                RECT rc;
+                if (!GetWindowRect(edit, out rc)) return Rectangle.Empty;
+                return new Rectangle(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+            }
+            catch { return Rectangle.Empty; }
+        }
+
+        private static bool IsUiaRule(Program.QuickJumpRule rule)
+        {
+            if (rule == null) return false;
+            string mode = string.IsNullOrEmpty(rule.Mode) ? "win32" : rule.Mode.Trim().ToLowerInvariant();
+            return mode == "uia";
         }
 
         // ---------------- 自动跳转：对话框检测与调度 ----------------
@@ -363,20 +610,28 @@ namespace AutoModeASUS
         }
 
         /// <summary>记录"跳转后需要恢复的原始文件名"(如另存为的建议名称)。</summary>
-        private static void ScheduleRestore(IntPtr edit, AutomationElement uiaEdit, string original, string injected)
+        private static void ScheduleRestore(IntPtr edit, AutomationElement uiaEdit, string original, string injected, IntPtr uiaHost = default(IntPtr))
         {
             if (string.IsNullOrEmpty(original) || string.IsNullOrEmpty(injected)) return;
             if (original.Trim().Equals(injected.Trim(), StringComparison.OrdinalIgnoreCase)) return;
 
             var r = new PendingRestore();
             r.Due = DateTime.Now.AddMilliseconds(RESTORE_DELAY_MS);
+            r.Deadline = DateTime.Now.AddMilliseconds(RESTORE_TIMEOUT_MS);
             r.Edit = edit;
             r.UiaEdit = uiaEdit;
+            r.UiaHost = uiaHost;
             r.Original = original;
             r.Injected = injected;
             _pendingRestores.Add(r);
         }
 
+        /// <summary>
+        /// 轮询等待对话框完成导航后恢复原文件名。
+        /// 判断依据: 文件名框变空(导航完成) → 写回原名称;
+        ///           仍等于注入路径(导航未完成) → 200ms 后重试, 超过 4s 则放弃;
+        ///           已变为其他内容(用户自己输入) → 不再干预。
+        /// </summary>
         private static void RunPendingRestores()
         {
             if (_pendingRestores.Count == 0) return;
@@ -386,25 +641,57 @@ namespace AutoModeASUS
             {
                 var r = _pendingRestores[i];
                 if (now < r.Due) continue;
-                _pendingRestores.RemoveAt(i);
 
                 try
                 {
-                    string cur = r.UiaEdit != null ? GetUiaValue(r.UiaEdit) : GetEditText(r.Edit);
-                    // 跳转成功后文件名框通常为空; 若用户已输入内容则保持不动
-                    if (!string.IsNullOrEmpty(cur)) continue;
-
-                    if (r.UiaEdit != null)
+                    // WPS: 导航后旧 AutomationElement 可能失效, 用对话框句柄重新定位
+                    AutomationElement uiaEdit = r.UiaEdit;
+                    if (r.UiaHost != IntPtr.Zero)
                     {
-                        var vp = r.UiaEdit.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+                        var dlg = FindWpsDialogElement(r.UiaHost);
+                        uiaEdit = dlg == null ? null : FindWpsFileNameEdit(dlg);
+                        if (uiaEdit == null)
+                        {
+                            if (now < r.Deadline) r.Due = now.AddMilliseconds(RESTORE_RETRY_MS);
+                            else _pendingRestores.RemoveAt(i);
+                            continue;
+                        }
+                    }
+
+                    string cur = uiaEdit != null ? GetUiaValue(uiaEdit) : GetEditText(r.Edit);
+
+                    // 用户已自行输入内容 → 放弃恢复
+                    if (!string.IsNullOrEmpty(cur) &&
+                        !cur.Trim().Equals(r.Injected.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        _pendingRestores.RemoveAt(i);
+                        continue;
+                    }
+
+                    // 仍是我们写入的路径: 等待导航完成
+                    if (!string.IsNullOrEmpty(cur) && now < r.Deadline)
+                    {
+                        r.Due = now.AddMilliseconds(RESTORE_RETRY_MS);
+                        continue;
+                    }
+
+                    // 文件名框已空(导航完成), 或等待超时 → 恢复原名称
+                    _pendingRestores.RemoveAt(i);
+                    if (uiaEdit != null)
+                    {
+                        var vp = uiaEdit.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
                         if (vp != null) vp.SetValue(r.Original);
                     }
                     else
                     {
                         SetTextWin32(r.Edit, r.Original);
                     }
+                    Program.Log("快速跳转: 已恢复原文件名 \"{0}\"", r.Original);
                 }
-                catch { }
+                catch
+                {
+                    _pendingRestores.RemoveAt(i);
+                }
             }
         }
 
@@ -489,40 +776,8 @@ namespace AutoModeASUS
 
         private static bool RuleJumpUia(IntPtr hwnd, string path, Program.QuickJumpRule rule)
         {
-            AutomationElement root;
-            try { root = AutomationElement.FromHandle(hwnd); }
-            catch (Exception ex)
-            {
-                Program.Log("快速跳转(规则 uia): UIA 获取失败 " + ex.Message);
-                return false;
-            }
-            if (root == null) return false;
-
-            AutomationElement edit = null;
-            // 指定 AutomationId 优先
-            if (!string.IsNullOrEmpty(rule.AutomationId))
-            {
-                try
-                {
-                    edit = root.FindFirst(TreeScope.Descendants,
-                        new PropertyCondition(AutomationElement.AutomationIdProperty, rule.AutomationId.Trim()));
-                }
-                catch { }
-            }
-            if (edit == null)
-            {
-                try
-                {
-                    edit = root.FindFirst(TreeScope.Descendants,
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
-                }
-                catch { }
-            }
-            if (edit == null)
-            {
-                Program.Log("快速跳转(规则 uia): 未找到 Edit 元素, 可在规则里填 automationId 指定");
-                return false;
-            }
+            AutomationElement edit = FindRuleUiaEdit(hwnd, rule);
+            if (edit == null) return false;
 
             try
             {
@@ -553,6 +808,43 @@ namespace AutoModeASUS
                 Program.Log("快速跳转(规则 uia)异常: " + ex.Message);
                 return false;
             }
+        }
+
+        /// <summary>按规则定位 UIA 编辑框（AutomationId 优先，否则第一个 Edit）。</summary>
+        private static AutomationElement FindRuleUiaEdit(IntPtr hwnd, Program.QuickJumpRule rule)
+        {
+            AutomationElement root;
+            try { root = AutomationElement.FromHandle(hwnd); }
+            catch (Exception ex)
+            {
+                Program.Log("快速跳转(规则 uia): UIA 获取失败 " + ex.Message);
+                return null;
+            }
+            if (root == null) return null;
+
+            AutomationElement edit = null;
+            // 指定 AutomationId 优先
+            if (!string.IsNullOrEmpty(rule.AutomationId))
+            {
+                try
+                {
+                    edit = root.FindFirst(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.AutomationIdProperty, rule.AutomationId.Trim()));
+                }
+                catch { }
+            }
+            if (edit == null)
+            {
+                try
+                {
+                    edit = root.FindFirst(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+                }
+                catch { }
+            }
+            if (edit == null)
+                Program.Log("快速跳转(规则 uia): 未找到 Edit 元素, 可在规则里填 automationId 指定");
+            return edit;
         }
 
         private static string GetProcessName(IntPtr hwnd)
@@ -643,7 +935,7 @@ namespace AutoModeASUS
                 IntPtr target = editHwnd != IntPtr.Zero ? editHwnd : new IntPtr(dlgHwnd);
                 PostMessage(target, WM_KEYDOWN, (IntPtr)VK_RETURN, (IntPtr)1);
                 PostMessage(target, WM_KEYUP, (IntPtr)VK_RETURN, (IntPtr)0xC0000001);
-                ScheduleRestore(IntPtr.Zero, edit, original, path);
+                ScheduleRestore(IntPtr.Zero, edit, original, path, new IntPtr(dlgHwnd));
                 Program.Log("快速跳转(WPS) → {0}", path);
                 return true;
             }
@@ -704,6 +996,13 @@ namespace AutoModeASUS
             return null;
         }
 
+        /// <summary>WPS 对话框的"文件名"输入框（无法识别对话框/输入框时返回 null）。</summary>
+        private static AutomationElement FindWpsEdit(IntPtr hwnd)
+        {
+            AutomationElement dialog = FindWpsDialogElement(hwnd);
+            return dialog == null ? null : FindWpsFileNameEdit(dialog);
+        }
+
         // ---------------- 获取资源管理器当前路径 ----------------
 
         /// <summary>
@@ -725,16 +1024,117 @@ namespace AutoModeASUS
         /// </summary>
         private static string GetFolderViaShellWindows()
         {
+            List<JumpCandidate> candidates = GetExplorerCandidates();
+            if (candidates.Count == 0) return null;
+
+            // 最近活动的帧（IsMostRecentFrame 由 Z 序判定）
+            JumpCandidate best = null;
+            foreach (var c in candidates)
+                if (c.IsMostRecentFrame) { best = c; break; }
+            if (best == null) return null;
+
+            string activeName = ExtractActiveTabName(best.FrameTitle);
+            foreach (var c in candidates)
+            {
+                if (c.Frame != best.Frame || !c.IsActiveTab) continue;
+                string path = c.Path.EndsWith("\\") ? c.Path : c.Path + "\\";
+                Program.Log("快速跳转(活动标签[{0}]) → {1}", activeName, path);
+                return path;
+            }
+
+            // 标题匹配失败(盘符根/库等显示名与路径末级不一致)时取该帧第一个有效路径
+            JumpCandidate first = null;
+            foreach (var c in candidates)
+                if (c.Frame == best.Frame) { first = c; break; }
+            if (first == null) return null;
+            string firstPath = first.Path.EndsWith("\\") ? first.Path : first.Path + "\\";
+            Program.Log("快速跳转(首标签, 标题未匹配:{0}) → {1}", activeName ?? "?", firstPath);
+            return firstPath;
+        }
+
+        /// <summary>
+        /// 枚举资源管理器窗口/标签页为候选项（300ms 缓存，供热键/浮层/自动跳转共用）。
+        /// </summary>
+        internal static List<JumpCandidate> GetExplorerCandidates()
+        {
+            DateTime now = DateTime.Now;
+            if (_candidateCache != null &&
+                (now - _candidateCacheAt).TotalMilliseconds < CANDIDATE_CACHE_MS)
+                return _candidateCache;
+
+            List<JumpCandidate> list = BuildExplorerCandidates();
+            _candidateCache = list;
+            _candidateCacheAt = now;
+            return list;
+        }
+
+        /// <summary>
+        /// 枚举资源管理器窗口/标签页为候选项。
+        /// 帧按 Z 序判定最近活动；帧内按标题中的活动标签名与路径末级文件夹名匹配，
+        /// 命中的标签标记 IsActiveTab（未命中时该帧无活动标签，调用方按首标签回退）。
+        /// </summary>
+        private static List<JumpCandidate> BuildExplorerCandidates()
+        {
+            var result = new List<JumpCandidate>();
+            List<ExplorerFrame> frames = EnumerateExplorerFrames();
+            if (frames.Count == 0) return result;
+
             // Z 序列表(最顶在前)
             var zOrder = new List<IntPtr>();
             EnumWindows((h, l) => { zOrder.Add(h); return true; }, IntPtr.Zero);
 
-            // 按帧分组收集有效路径
-            var frames = new Dictionary<IntPtr, List<string>>();
+            IntPtr bestFrame = IntPtr.Zero;
+            int bestRank = int.MaxValue;
+            foreach (var f in frames)
+            {
+                int rank = zOrder.IndexOf(f.Hwnd);
+                if (rank < 0) rank = int.MaxValue - 1;
+                if (rank < bestRank) { bestRank = rank; bestFrame = f.Hwnd; }
+            }
+
+            foreach (var f in frames)
+            {
+                string activeName = ExtractActiveTabName(f.Title);
+                bool activeAssigned = false;
+                foreach (var p in f.Paths)
+                {
+                    bool isActive = false;
+                    if (activeName != null && !activeAssigned)
+                    {
+                        string leaf;
+                        try { leaf = Path.GetFileName(p.TrimEnd('\\')); } catch { leaf = null; }
+                        if (!string.IsNullOrEmpty(leaf) &&
+                            leaf.Equals(activeName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            isActive = true;
+                            activeAssigned = true;
+                        }
+                    }
+                    result.Add(new JumpCandidate
+                    {
+                        Path = p,
+                        Frame = f.Hwnd,
+                        FrameTitle = f.Title,
+                        IsActiveTab = isActive,
+                        IsMostRecentFrame = f.Hwnd == bestFrame
+                    });
+                }
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 通过 Shell.Application (IShellWindows) 枚举资源管理器窗口与 Win11 标签页(每个标签是独立 COM 条目)，
+        /// 按顶层帧窗口(GetAncestor GA_ROOT)分组收集有效本地路径（顺序与 COM 枚举一致、帧内去重）。
+        /// </summary>
+        private static List<ExplorerFrame> EnumerateExplorerFrames()
+        {
+            var frames = new List<ExplorerFrame>();
+            var byHwnd = new Dictionary<IntPtr, ExplorerFrame>();
             try
             {
                 Type t = Type.GetTypeFromProgID("Shell.Application");
-                if (t == null) return null;
+                if (t == null) return frames;
                 dynamic shell = Activator.CreateInstance(t);
                 dynamic windows = shell.Windows();
                 int count = windows.Count;
@@ -757,13 +1157,17 @@ namespace AutoModeASUS
                         IntPtr frame = GetAncestor(new IntPtr(hwndVal), GA_ROOT);
                         if (frame == IntPtr.Zero) continue;
 
-                        List<string> list;
-                        if (!frames.TryGetValue(frame, out list))
+                        ExplorerFrame f;
+                        if (!byHwnd.TryGetValue(frame, out f))
                         {
-                            list = new List<string>();
-                            frames[frame] = list;
+                            f = new ExplorerFrame { Hwnd = frame };
+                            var tsb = new StringBuilder(512);
+                            GetWindowText(frame, tsb, tsb.Capacity);
+                            f.Title = tsb.ToString();
+                            byHwnd[frame] = f;
+                            frames.Add(f);
                         }
-                        if (!list.Contains(path)) list.Add(path);
+                        if (!f.Paths.Contains(path)) f.Paths.Add(path);
                     }
                     catch { /* 个别条目不可访问, 跳过 */ }
                 }
@@ -771,44 +1175,8 @@ namespace AutoModeASUS
             catch (Exception ex)
             {
                 Program.Log("快速跳转: Shell.Application 枚举失败 " + ex.Message);
-                return null;
             }
-            if (frames.Count == 0) return null;
-
-            // 最近活动的帧(Z 序最靠前; 最小化/隐藏帧排最后)
-            IntPtr bestFrame = IntPtr.Zero;
-            int bestRank = int.MaxValue;
-            foreach (var f in frames.Keys)
-            {
-                int rank = zOrder.IndexOf(f);
-                if (rank < 0) rank = int.MaxValue - 1;
-                if (rank < bestRank) { bestRank = rank; bestFrame = f; }
-            }
-
-            var paths = frames[bestFrame];
-
-            // 用帧标题消歧活动标签
-            var tsb = new StringBuilder(512);
-            GetWindowText(bestFrame, tsb, tsb.Capacity);
-            string activeName = ExtractActiveTabName(tsb.ToString());
-            if (activeName != null)
-            {
-                foreach (var p in paths)
-                {
-                    string leaf;
-                    try { leaf = Path.GetFileName(p.TrimEnd('\\')); } catch { continue; }
-                    if (!string.IsNullOrEmpty(leaf) &&
-                        leaf.Equals(activeName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Program.Log("快速跳转(活动标签[{0}]) → {1}", activeName, p);
-                        return p.EndsWith("\\") ? p : p + "\\";
-                    }
-                }
-            }
-
-            string first = paths[0];
-            Program.Log("快速跳转(首标签, 标题未匹配:{0}) → {1}", activeName ?? "?", first);
-            return first.EndsWith("\\") ? first : first + "\\";
+            return frames;
         }
 
         /// <summary>
@@ -905,6 +1273,18 @@ namespace AutoModeASUS
             public int rectRight;
             public int rectBottom;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll")]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
