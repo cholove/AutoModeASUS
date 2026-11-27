@@ -32,6 +32,7 @@ namespace AutoModeASUS
         private const string APP_NAME = "AutoModeASUS";
         private const string MUTEX_NAME = "AutoModeASUS_Singleton";
         private const string RUN_KEY = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string TASK_NAME = "AutoModeASUS";
         private const string CONFIG_FILE = "config.json";
         private const string LOG_FILE = @"log\auto-mode.log";
         internal const string STOP_FLAG = "stop.flag";
@@ -181,27 +182,125 @@ namespace AutoModeASUS
             return (int)(((uint)Environment.TickCount - lii.dwTime) / 1000u);
         }
 
-        // ---------------- 单实例 / 自启 ----------------
-        private static void InstallAutoStart()
+        // ---------------- 单实例 / 自启 / 提权 ----------------
+        /// <summary>当前进程是否具备管理员权限（WMI 的 root\WMI 命名空间需要管理员才能访问）。</summary>
+        internal static bool IsElevated()
         {
-            using (var key = Registry.CurrentUser.OpenSubKey(RUN_KEY, true))
+            try
             {
-                if (key == null) throw new Exception("无法打开 HKCU Run 键");
-                key.SetValue(APP_NAME, "\"" + Application.ExecutablePath + "\"");
+                using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    return new System.Security.Principal.WindowsPrincipal(id)
+                        .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>以管理员身份重新启动自身（弹出一次 UAC）; 启动成功返回 true。</summary>
+        private static bool RelaunchElevated(params string[] args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                if (args != null && args.Length > 0)
+                    psi.Arguments = string.Join(" ", Array.ConvertAll(args, a => "\"" + a + "\""));
+                Process.Start(psi);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log("自提权失败: " + ex.Message);
+                return false;
             }
         }
 
-        private static void UninstallAutoStart()
+        private static string SchtasksPath
         {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"); }
+        }
+
+        private static string RunTool(string exe, string args, out int exitCode)
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                string outp = p.StandardOutput.ReadToEnd();
+                string err = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                exitCode = p.ExitCode;
+                return outp + err;
+            }
+        }
+
+        /// <summary>
+        /// 注册开机自启：计划任务 (ONLOGON + 最高权限)。登录后直接以管理员身份运行，不弹 UAC。
+        /// 同时清理旧的 HKCU Run 项，避免同一程序被启动两次。
+        /// </summary>
+        private static void InstallAutoStart()
+        {
+            string args = "/Create /TN \"" + TASK_NAME + "\" /SC ONLOGON /RL HIGHEST /F /TR \"\\\"" +
+                          Application.ExecutablePath + "\\\"\"";
+            int code;
+            string output = RunTool(SchtasksPath, args, out code);
+            if (code != 0)
+                throw new Exception("计划任务创建失败(exit " + code + "): " + output.Trim());
             using (var key = Registry.CurrentUser.OpenSubKey(RUN_KEY, true))
             {
                 if (key != null) key.DeleteValue(APP_NAME, false);
             }
         }
 
+        private static void UninstallAutoStart()
+        {
+            int code;
+            RunTool(SchtasksPath, "/Delete /TN \"" + TASK_NAME + "\" /F", out code); // 任务不存在时返回非 0，忽略
+            using (var key = Registry.CurrentUser.OpenSubKey(RUN_KEY, true))
+            {
+                if (key != null) key.DeleteValue(APP_NAME, false);
+            }
+        }
+
+        /// <summary>
+        /// 迁移旧自启方式：旧版写 HKCU Run(普通权限启动 → WMI 拒绝访问)，
+        /// 本项目现在改为最高权限计划任务；管理员启动时自动完成一次迁移。
+        /// </summary>
+        private static void TryMigrateAutoStart()
+        {
+            try
+            {
+                if (!IsElevated()) return;
+                using (var key = Registry.CurrentUser.OpenSubKey(RUN_KEY, false))
+                {
+                    if (key == null || key.GetValue(APP_NAME) == null) return;
+                }
+                InstallAutoStart();
+                Log("自启已从 HKCU Run 迁移为计划任务(最高权限, 登录不再弹 UAC)");
+            }
+            catch (Exception ex)
+            {
+                Log("自启迁移失败(仍使用 HKCU Run, 每次登录需确认 UAC): " + ex.Message);
+            }
+        }
+
         // ---------------- CLI ----------------
         private static int RunCli(string[] args)
         {
+            // 写 WMI / 注册计划任务都需要管理员权限，提前给出明确提示
+            if (!IsElevated() &&
+                (args[0] == "set" || args[0] == "--install" || args[0] == "--uninstall"))
+            {
+                Console.WriteLine("该操作需要管理员权限, 请右键 exe →“以管理员身份运行”后重试");
+                return 1;
+            }
             switch (args[0])
             {
                 case "get":
@@ -323,6 +422,19 @@ namespace AutoModeASUS
                 return RunCli(args);
             }
 
+            // 托盘模式：WMI(root\WMI → AsusAtkWmi_WMNB) 需要管理员权限，
+            // 非管理员时自提权重启；用户取消 UAC 则退化为只读运行(图标灰色=状态未知)
+            if (!IsElevated())
+            {
+                Log("当前进程非管理员权限, 尝试以管理员身份重新启动");
+                if (RelaunchElevated())
+                {
+                    Log("已请求提权启动新实例, 本实例退出");
+                    return 0;
+                }
+                Log("提权未完成(用户取消 UAC?), 以受限模式继续: 图标灰色(状态未知), 模式切换不可用");
+            }
+
             // 托盘模式：单实例
             bool createdNew;
             using (var mutex = new Mutex(true, MUTEX_NAME, out createdNew))
@@ -337,8 +449,10 @@ namespace AutoModeASUS
                 try { FreeConsole(); } catch { }
 
                 var cfg = LoadConfig();
-                Log("==== AutoMode 启动, 空闲阈值 {0}s, 轮询 {1}s, 托盘=有 ====",
-                    cfg.IdleSeconds, cfg.PollSeconds);
+                Log("==== AutoMode 启动, 空闲阈值 {0}s, 轮询 {1}s, 托盘=有, 管理员={2} ====",
+                    cfg.IdleSeconds, cfg.PollSeconds, IsElevated());
+
+                TryMigrateAutoStart();
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -499,12 +613,30 @@ namespace AutoModeASUS
         private int ReadModeSafe()
         {
             try { using (var w = new AsusWmi()) return w.GetMode(); }
-            catch { return -1; }
+            catch (Exception ex)
+            {
+                // 限频记录(60s), 避免每轮轮询刷屏
+                if ((DateTime.Now - _lastReadFailLog).TotalSeconds >= 60)
+                {
+                    _lastReadFailLog = DateTime.Now;
+                    Program.Log("读取模式失败(图标显示灰色=状态未知): " + ex.Message);
+                }
+                return -1;
+            }
         }
+
+        private DateTime _lastReadFailLog = DateTime.MinValue;
 
         private void RefreshUi(int mode)
         {
-            if (mode < 0) return;
+            if (mode < 0)
+            {
+                // 状态未知: 显示灰色风扇, 便于区分"读不到状态"与"标准模式"
+                _miPerf.Checked = _miBal.Checked = _miSil.Checked = false;
+                ReplaceIcon(MakeIcon(Color.FromArgb(128, 128, 128)));
+                _icon.Text = "AutoMode 华硕性能模式 - 状态未知(需管理员权限)";
+                return;
+            }
             _miPerf.Checked = mode == AsusWmi.MODE_TURBO;
             _miBal.Checked = mode == AsusWmi.MODE_BALANCED;
             _miSil.Checked = mode == AsusWmi.MODE_SILENT;
@@ -546,7 +678,7 @@ namespace AutoModeASUS
                 }
 
                 int actual = ReadModeSafe();
-                if (actual < 0) return; // 读取失败, 下轮再试
+                if (actual < 0) { RefreshUi(-1); return; } // 读取失败(如无管理员权限), 图标转灰色, 下轮再试
                 RefreshUi(actual);
 
                 if (_paused) return; // 自动切换已暂停 → 只刷新显示
