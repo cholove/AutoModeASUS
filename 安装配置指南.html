@@ -102,6 +102,7 @@
   .dot.silent { background: var(--green); }
   .dot.balanced { background: var(--orange); }
   .dot.turbo { background: var(--red); }
+  .dot.unknown { background: #808080; }
   .tip {
     background: #fff8e8;
     border-left: 4px solid var(--orange);
@@ -152,7 +153,8 @@
   <ol>
     <li><strong>操作系统</strong>：Windows 10 (1903+) 或 Windows 11（自带 .NET Framework 4.8，无需额外安装运行时）</li>
     <li><strong>华硕机型</strong>：需已安装 ASUS 系统驱动（MyASUS 或 ATK Package），否则无法读写性能模式</li>
-    <li>验证驱动是否可用：拷贝过去后运行 <code>AutoModeASUS.exe get</code>，能返回“当前模式”即说明 WMI 通道正常</li>
+    <li><strong>管理员权限</strong>：读写性能模式走华硕 WMI 通道，普通权限会被系统拒绝（<code>拒绝访问</code>）。程序启动时若发现自己不是管理员，会自动弹一次 UAC 并以管理员身份重启自身；取消 UAC 则只能以受限模式运行（托盘图标灰色、无法切换模式）</li>
+    <li>验证驱动是否可用：拷贝过去后运行 <code>AutoModeASUS.exe get</code>（需管理员控制台），能返回“当前模式”即说明 WMI 通道正常</li>
   </ol>
 </section>
 
@@ -169,6 +171,7 @@
 
 <section>
   <h2><span class="num">三</span>安装步骤</h2>
+  <div class="tip">下文第 2~4 步的命令需要在<strong>管理员命令行</strong>中执行（右键“终端/命令提示符”→ 以管理员身份运行）；第 5 步直接双击 exe 即可，程序会自己弹 UAC 提权。</div>
 <pre><code><span class="cmt">:: 1. 把文件放到一个固定目录，例如</span>
 D:\Software\AutoModeASUS\
 
@@ -180,11 +183,12 @@ AutoModeASUS.exe set silent    <span class="cmt">:: 安静</span>
 AutoModeASUS.exe set balanced  <span class="cmt">:: 标准</span>
 AutoModeASUS.exe set turbo     <span class="cmt">:: 性能</span>
 
-<span class="cmt">:: 4. 安装开机自启（写入当前用户的注册表 Run 键）</span>
+<span class="cmt">:: 4. 安装开机自启（注册计划任务：登录时以最高权限启动，不弹 UAC；需管理员运行）</span>
 AutoModeASUS.exe --install
 
-<span class="cmt">:: 5. 启动托盘后台程序</span>
+<span class="cmt">:: 5. 启动托盘后台程序（非管理员会自动弹 UAC 提权重启）</span>
 AutoModeASUS.exe</code></pre>
+  <div class="tip">旧版写在 <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run</code> 的自启项，会在管理员启动时自动迁移为计划任务并删除，避免同一程序被启动两次。</div>
 </section>
 
 <section>
@@ -193,7 +197,8 @@ AutoModeASUS.exe</code></pre>
     <li><strong>托盘图标</strong>：任务栏右下角出现<strong>风扇图标</strong>，颜色对应当前模式
       <span class="dot silent"></span>绿=安静
       <span class="dot balanced"></span>橙=标准
-      <span class="dot turbo"></span>红=性能</li>
+      <span class="dot turbo"></span>红=性能
+      <span class="dot unknown"></span>灰=状态未知（未获管理员权限，读不到 WMI 状态）</li>
     <li><strong>右键菜单</strong>：可手动切换三档模式，勾选状态实时同步</li>
     <li><strong>自动切换</strong>：停止操作 5 分钟后自动切标准（橙色），动鼠标恢复后自动切回性能（红色）</li>
     <li><strong>Fn+F 手动切换</strong>：按键盘 Fn+F 后，程序会尊重手动选择并以该档为新偏好</li>
@@ -205,18 +210,20 @@ AutoModeASUS.exe</code></pre>
   <h2><span class="num">五</span>常见问题</h2>
   <table>
     <tr><th>现象</th><th>原因与处理</th></tr>
-    <tr><td><code>get</code> 命令报错“读取失败”</td><td>非华硕机型或未装 ATK/MyASUS 驱动，本程序无法使用</td></tr>
-    <tr><td>托盘图标一直是灰色</td><td>WMI 初始化失败，查看 <code>log\auto-mode.log</code> 定位</td></tr>
-    <tr><td>Ctrl+G 对管理员权限对话框无效</td><td>需右键 exe →“以管理员身份运行”（或设置快捷方式属性勾选）</td></tr>
+    <tr><td><code>get</code> 命令报错“读取失败”</td><td>非华硕机型；或未装 ATK/MyASUS 驱动；或当前控制台不是管理员（报 <code>拒绝访问</code>）</td></tr>
+    <tr><td>托盘图标一直是灰色</td><td>程序没拿到管理员权限，日志里是 <code>读取模式失败</code>。确认任务管理器里 “以管理员身份运行” 列为“是”；否则退出后用 <code>schtasks /Run /TN AutoModeASUS</code> 启动，或重新双击 exe 并在 UAC 中选“是”</td></tr>
+    <tr><td>右键菜单点了没反应 / 图标不变色</td><td>同上，日志 <code>托盘切换失败: 拒绝访问</code> 即权限问题；驱动异常时看 <code>log\auto-mode.log</code></td></tr>
+    <tr><td>Ctrl+G 对管理员权限对话框无效</td><td>程序已默认以管理员身份运行；若曾在 UAC 中取消提权，退出重启并确认 UAC</td></tr>
     <tr><td>提示“已有实例在运行”</td><td>单实例保护，先运行 <code>stop.bat</code> 或任务管理器结束旧进程</td></tr>
-    <tr><td>开机没有自动启动</td><td>重新执行 <code>AutoModeASUS.exe --install</code>，注意自启绑定的是当前路径，移动目录后需重装</td></tr>
+    <tr><td>开机没有自动启动</td><td>用 <code>schtasks /Query /TN AutoModeASUS</code> 检查计划任务；重新执行（管理员）<code>AutoModeASUS.exe --install</code> 可重建，注意自启绑定当前路径，移动目录后需重装</td></tr>
   </table>
 </section>
 
 <section>
   <h2><span class="num">六</span>卸载</h2>
-<pre><code>AutoModeASUS.exe --uninstall   <span class="cmt">:: 移除开机自启</span>
+<pre><code>AutoModeASUS.exe --uninstall   <span class="cmt">:: 移除开机自启（计划任务 + 旧 Run 项）</span>
 <span class="cmt">:: 再直接删除整个目录即可</span></code></pre>
+  <div class="tip">先右键菜单「退出」停掉托盘进程，否则 exe 被占用、无法删除目录。</div>
 </section>
 
 </main>

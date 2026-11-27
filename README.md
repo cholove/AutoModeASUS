@@ -5,6 +5,7 @@
 > C# 移植版（2026-08-10 交付）。单 exe、零依赖、Win11 原生运行，直接替换原 Python 版。
 > 2026-09-07 新增**文件对话框快速跳转（Ctrl+G）**，Python 旧版及迁移期诊断脚本已清理。
 > 2026-10-26 新增**对话框自动跳转**（对话框出现即跳转，无需按 Ctrl+G，可在托盘关闭）。
+> 2026-11-27 修复托盘图标不变色/无法切换模式：补管理员权限（启动自提权 + 最高权限计划任务自启），详见「权限与开机自启」。
 
 ## 功能
 
@@ -19,7 +20,7 @@
 | **打开/保存对话框出现时** | **自动跳转到当前资源管理器打开的文件夹**（免快捷键，可托盘关闭） |
 | 托盘「文件对话框快速跳转」开关 | 启用/停用 Ctrl+G，状态写入 config.json |
 | 托盘「对话框自动跳转」开关 | 启用/停用自动跳转（与 Ctrl+G 相互独立），状态写入 config.json |
-| 托盘图标 | **五叶风扇形状**，整体颜色实时反映当前模式（绿=安静 橙=标准 红=性能） |
+| 托盘图标 | **五叶风扇形状**，整体颜色实时反映当前模式（绿=安静 橙=标准 红=性能）；**灰=状态未知**（未获管理员权限，读不到 WMI 状态） |
 
 ## 文件对话框快速跳转（Ctrl+G）
 
@@ -100,7 +101,7 @@
 
 | 情况 | 表现与处理 |
 |---|---|
-| 目标程序以**管理员权限**运行 | UIPI 拦截注入，跳转失败并在日志提示。需本程序同样以管理员运行 |
+| 目标程序以**管理员权限**运行 | UIPI 拦截注入，跳转失败并在日志提示。本程序启动时会自动提权到管理员（见「权限与开机自启」），正常情况下不受影响 |
 | Win11 资源管理器**多标签** | ✅ 已支持：帧标题活动标签名 + 标签路径末级文件夹名匹配（2026-10-18 修复）。若标签显示名与文件夹名不一致（盘符根"本地磁盘 (D:)"、库等），退化为取该帧第一个标签路径 |
 | 资源管理器停在**主页/快速访问/此电脑** | 地址栏不是文件系统路径，回退逻辑也取不到有效路径，日志提示"未获取到资源管理器当前文件夹" |
 | Ctrl+G 已被其他程序占用 | 启动时注册失败，日志提示并自动禁用该功能（如同时运行 Listary / XiaoYao 需先退出其一） |
@@ -112,29 +113,46 @@
 
 ```bat
 :: 后台运行（托盘 + 日志），双击 exe 亦可
+:: 若当前不是管理员，程序会自动弹出一次 UAC 并以管理员身份重启自身
 D:\Software\AutoModeASUS\AutoModeASUS.exe
 
-:: 安装开机自启（HKCU Run，指向 exe 自身）
+:: 安装开机自启（计划任务，登录时以最高权限启动，不弹 UAC；需管理员权限执行）
 AutoModeASUS.exe --install
 
-:: 卸载开机自启
+:: 卸载开机自启（删除计划任务并清理旧的 HKCU Run 项）
 AutoModeASUS.exe --uninstall
 ```
 
 开机自启已默认安装完毕，重启后自动生效，无需其他操作。
 
+## 权限与开机自启
+
+切换性能模式走华硕 WMI 通道（`root\WMI` → `AsusAtkWmi_WMNB`），**普通权限访问会被系统拒绝（拒绝访问）**，表现为托盘图标一直是灰色、菜单点击无反应。因此：
+
+- **运行权限**：程序启动时检测自身是否管理员；不是则用 `runas` 重新拉起自身（弹一次 UAC），原实例退出。若用户取消 UAC，则以受限模式继续运行：图标显示灰色（状态未知），模式切换不可用，日志按 60s 限频记录“读取模式失败”。
+- **开机自启**：`--install` 注册的是**计划任务** `AutoModeASUS`（`ONLOGON` + `RunLevel=HighestAvailable`），登录后直接以管理员身份运行，不再弹 UAC。旧版本写在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的自启项会在管理员启动时**自动迁移**为计划任务并删除，避免同一程序被启动两次。
+
+```bat
+:: 查看自启任务
+schtasks /Query /TN AutoModeASUS
+:: 立即启动（不弹 UAC）
+schtasks /Run   /TN AutoModeASUS
+```
+
 ## 命令行
 
 ```
 AutoModeASUS.exe                后台运行(托盘+日志, 单实例, 无控制台窗口)
-AutoModeASUS.exe get            读取当前性能模式
+AutoModeASUS.exe get            读取当前性能模式（需管理员权限）
 AutoModeASUS.exe set balanced   切标准模式   (同 0)
 AutoModeASUS.exe set silent     切安静模式   (同 1)
 AutoModeASUS.exe set turbo      切性能模式   (同 2)
 AutoModeASUS.exe diag           诊断: 枚举 WMI 实例/参数名/返回值（排障用）
-AutoModeASUS.exe --install      安装开机自启
+AutoModeASUS.exe --install      安装开机自启（计划任务，最高权限）
 AutoModeASUS.exe --uninstall    移除开机自启
 ```
+
+> `set` / `--install` / `--uninstall` 在非管理员控制台下会直接提示“该操作需要管理员权限”，请右键 exe →「以管理员身份运行」后重试。
 
 停止后台进程：托盘菜单「退出」，或双击 `stop.bat`（写 stop.flag，下个轮询周期退出）。
 
@@ -199,8 +217,9 @@ copy /Y bin\Release\AutoModeASUS.exe AutoModeASUS.exe
 - 日志：`log\auto-mode.log`（超 1MB 自动轮转为 .old，UTF-8 编码）
 - 常见问题：
   - **读取模式失败 / 无效的方法参数**：确认华硕 System Control Interface 驱动正常（设备管理器里能看到 ATK 设备）。可用 `AutoModeASUS.exe diag` 逐层打印 WMI 枚举、实例路径、inParams/outParams 属性名及返回值。
+  - **托盘图标一直是灰色 / 点菜单切不了模式**：日志里是 `读取模式失败` 或 `托盘切换失败: 拒绝访问` → 进程没有管理员权限。确认任务管理器里 `AutoModeASUS.exe` 的“以管理员身份运行”列为“是”；若不是，退出后重新启动（会弹 UAC）或用 `schtasks /Run /TN AutoModeASUS` 启动。
   - **提示"已有实例在运行"但找不到进程**：单实例互斥锁名为 `AutoModeASUS_Singleton`（**与旧 Python 版同名，两版天然互斥**）。有残留进程时用 `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "AutoMode" }` 找到后杀之。
-  - **开机自启不生效**：确认 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 里的 `AutoModeASUS` 条目值为 `"D:\Software\AutoModeASUS\AutoModeASUS.exe"`。
+  - **开机自启不生效**：`--install` 注册的是计划任务，用 `schtasks /Query /TN AutoModeASUS` 确认存在且 `RunLevel=HighestAvailable`、`Command` 指向 `D:\Software\AutoModeASUS\AutoModeASUS.exe`；重新执行一次 `AutoModeASUS.exe --install`（需管理员）可重建。若仍有旧的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AutoModeASUS` 条目，管理员启动程序时会自动迁移删除。
   - **想改空闲时长**：编辑 config.json 的 `IdleSeconds`，改完重启进程。
   - **托盘图标颜色与模式不符**：状态每 PollSeconds（10s）刷新一次，属正常轮询延迟。
   - **Ctrl+G 无反应**：查日志。① 热键被占用会提示"注册失败"，退出 Listary/XiaoYao 等同类工具后重启本程序；② 只有前台是文件对话框时才生效；③ 日志"未找到文件名编辑框/未识别到 WPS 文件浏览框"说明该对话框形态未覆盖。
@@ -212,6 +231,7 @@ copy /Y bin\Release\AutoModeASUS.exe AutoModeASUS.exe
 
 | 日期 | 内容 |
 |---|---|
+| 2026-11-27 | 修复"托盘图标不变色 / 鼠标点菜单切不了模式"：根因是 WMI 通道需要管理员权限，重启后由 `HKCU Run` 以普通权限启动导致 `拒绝访问`。新增启动自提权（`runas` 重启自身，取消 UAC 则降级为只读运行）、开机自启改为 `ONLOGON + HighestAvailable` 计划任务并自动迁移旧 Run 项、读失败时图标显示灰色（状态未知）且按 60s 限频记日志、CLI 写操作在非管理员下给出明确提示 |
 | 2026-10-26 | 新增对话框**自动跳转**（免 Ctrl+G）：每 250ms 扫描新出现的文件对话框（标准 `#32770`、WPS `KcfdFileDialog`、`QuickJumpRules` 窗口），延时 400ms 注入并最多重试 3 次；另存为对话框跳转后自动恢复原建议文件名；新增托盘开关与配置项 `AutoJumpEnabled`（与热键独立） |
 | 2026-10-18 | Ctrl+G 修复 Win11 多标签取错路径：按帧分组 `IShellWindows` 标签条目，用帧标题中的活动标签名匹配末级文件夹名，精确取当前活动标签（原逻辑因标签 HWND 非顶层窗口而恒取首个标签；曾试验 UIA 地址栏方案，新版资源管理器不暴露路径已弃用）；删除历史中的 `CSharp_迁移方案.md` |
 | 2026-09-07 | 新增 `QuickJump.cs`：文件对话框 Ctrl+G 跳转到资源管理器当前文件夹；支持 WPS 自绘浏览框（Qt + UIA）；新增 `QuickJumpRules` 自定义窗口规则，扩展其他程序对话框支持；托盘新增开关项并持久化到 config.json；清理 Python 旧版（`AutoMode.py`）、8 个 `diag_atk*.py` 诊断脚本、`system_test.py` 及测试输出文件；新增 `.gitignore` |
